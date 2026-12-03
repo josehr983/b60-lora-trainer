@@ -365,6 +365,8 @@ def main() -> None:
     ap.add_argument("--pila", type=int, default=0, help="diagnóstico: vuelca la pila de Python cada N segundos")
     ap.add_argument("--versiones", default="", help="carpeta de versiones: cada corrida escribe en una NUEVA vNNN_<nombre> (nunca sobrescribe)")
     ap.add_argument("--nombre", default="b60")
+    ap.add_argument("--extra", default="", help="jsonl de ejemplos extra (p. ej. APROBADO_PARA_ENTRENAR) que se agregan a la época")
+    ap.add_argument("--extra-factor", type=int, default=1, help="cuántas copias de cada ejemplo extra (en posiciones distintas del barajado)")
     ap.add_argument("--repaso", default="", help="jsonl de repaso (lo ya aprendido) que se mezcla con el lote nuevo")
     ap.add_argument("--repaso-frac", type=float, default=0.0, help="fracción de los tokens SUPERVISADOS totales que viene del repaso")
     ap.add_argument("--no-verificar-hashes", action="store_true", help="retomar aunque cambien dataset/base (NO recomendado)")
@@ -412,6 +414,24 @@ def main() -> None:
     random.Random(a.semilla).shuffle(datos)                           # igual que entrenar_chico
     ejemplos, fuera = codificar_todo(datos, "nuevo")
     del datos
+    extra_info = None
+    if a.extra:
+        crudos = cargar(Path(a.extra))
+        # _no_aprender: codificar() lo IGNORA en silencio si el número de turnos del asistente no coincide con los tramos que
+        # encuentra en el texto → aquí se exige que coincida en cada ejemplo extra marcado (si no, no se entrena).
+        from codificar_chequeo import chequear_no_aprender
+        malos = chequear_no_aprender(tok, crudos, a.max_len)
+        if malos:
+            sys.exit(f"--extra: {len(malos)} ejemplos con _no_aprender que codificar() no puede aplicar: {malos[:10]}")
+        ext, fuera_e = codificar_todo(crudos, "extra")
+        if fuera_e:
+            sys.exit(f"--extra: {fuera_e} ejemplos quedan fuera (largo > {a.max_len} o sin turnos): revisar el archivo")
+        ids_e = [e.get("_id") for e in ext]
+        ejemplos = ejemplos + [dict(e) for e in ext for _ in range(a.extra_factor)]
+        random.Random(a.semilla + 41).shuffle(ejemplos)
+        extra_info = {"archivo": a.extra, "ejemplos": len(ext), "factor": a.extra_factor, "ids": ids_e,
+                      "tokens_supervisados": sum(e["_sup"] for e in ext)}
+        print(f"extra: {len(ext)} ejemplos × {a.extra_factor} · {extra_info['tokens_supervisados']} tokens supervisados c/u", flush=True)
     mezcla = {}
     if a.repaso and a.repaso_frac > 0:
         # repaso estratificado por competencia según TOKENS SUPERVISADOS (no por filas): del repaso se toman, al azar con
@@ -439,12 +459,13 @@ def main() -> None:
         ejemplos = ejemplos + elegidos
         random.Random(a.semilla + 29).shuffle(ejemplos)
     for e in ejemplos:
-        d = mezcla.setdefault(e["_comp"], {"nuevo_ej": 0, "nuevo_sup": 0, "repaso_ej": 0, "repaso_sup": 0})
-        d[f"{e['_origen']}_ej"] += 1
-        d[f"{e['_origen']}_sup"] += e["_sup"]
+        d = mezcla.setdefault(e["_comp"], {"nuevo_ej": 0, "nuevo_sup": 0, "repaso_ej": 0, "repaso_sup": 0, "extra_ej": 0, "extra_sup": 0})
+        d[f"{e['_origen']}_ej"] = d.get(f"{e['_origen']}_ej", 0) + 1
+        d[f"{e['_origen']}_sup"] = d.get(f"{e['_origen']}_sup", 0) + e["_sup"]
     print("mezcla por competencia (ejemplos / tokens supervisados):", flush=True)
     for c, d in sorted(mezcla.items()):
-        print(f"  {c:14s} nuevo {d['nuevo_ej']:5d} / {d['nuevo_sup']:8d} · repaso {d['repaso_ej']:5d} / {d['repaso_sup']:8d}", flush=True)
+        print(f"  {c:24s} nuevo {d['nuevo_ej']:5d} / {d['nuevo_sup']:8d} · repaso {d['repaso_ej']:5d} / {d['repaso_sup']:8d} · "
+              f"extra {d['extra_ej']:4d} / {d['extra_sup']:7d}", flush=True)
 
     import hashlib
 
@@ -473,6 +494,7 @@ def main() -> None:
         return out
 
     hashes = {"datos": md5_archivo(a.datos), "repaso": md5_archivo(a.repaso) if a.repaso else None,
+              "extra": md5_archivo(a.extra) if a.extra else None,
               "base": md5_modelo(a.modelo),
               "adaptador_partida": md5_archivo(Path(a.desde) / "adapter_model.safetensors") if a.desde else None}
     print(f"muestras: {len(ejemplos)} (fuera por largo o sin turnos: {fuera}) · tokens {sum(len(e['input_ids']) for e in ejemplos)}",
@@ -596,7 +618,7 @@ def main() -> None:
     if a.reanudar:
         est = torch.load(Path(a.reanudar) / "estado_entrenador.pt", map_location="cpu", weights_only=False)
         viejos = est.get("hashes") or {}
-        for k_ in ("datos", "repaso", "base"):
+        for k_ in ("datos", "repaso", "extra", "base"):
             if viejos.get(k_) != hashes.get(k_):
                 msg = f"retomar: el hash de «{k_}» cambió ({viejos.get(k_)} → {hashes.get(k_)})"
                 if not a.no_verificar_hashes:
@@ -651,6 +673,7 @@ def main() -> None:
         manif = {"inicio": time.strftime("%Y-%m-%d %H:%M:%S"), "host": platform.node(), "args": vars(a), "hashes": hashes,
                  "ejemplos": len(ejemplos), "tokens": sum(len(e["input_ids"]) for e in ejemplos),
                  "tokens_supervisados": sum(e["_sup"] for e in ejemplos), "mezcla": mezcla, "plan_pasos": plan,
+                 "extra": extra_info,
                  "versiones": {"torch": torch.__version__, "transformers": transformers.__version__, "peft": peft.__version__,
                                "fla": vfla}}
         (Path(a.salida) / "MANIFIESTO.json").write_text(json.dumps(manif, ensure_ascii=False, indent=1), encoding="utf-8")

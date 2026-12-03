@@ -24,6 +24,12 @@ empaquetada en cajas de 16K, caché de Triton caliente. tok/s = tokens reales (s
 | + 4 capas sin checkpoint en cajas ≤ 16K | 984 | 1.253–1.346 | 613–979 |
 | **+ LoRA fusionada «exacta2» (bf16 alto+bajo, `mm(out_dtype=fp32)`)** | **1.102** | **1.479–1.577** | **665–1.080** |
 
+**Entrenamiento real (3-dic-2026):** época completa de un dataset de 8.621 ejemplos (15,97 M tokens, hasta 28K tokens por
+ejemplo), retomando un adaptador ya entrenado: **539 pasos en 4 h 02 min a 1.103 tok/s de promedio**, memoria pico 18,6 GB, sin
+errores. Pérdida en un dev apartado (296 ejemplos): 0,3883 → **0,3694 (−4,9 %)**. El adaptador fusionado y convertido a GGUF Q8_0
+(llama.cpp `convert_hf_to_gguf.py`) sirve correctamente; el proceso de fusión reproduce bit a bit los tensores de un GGUF de
+referencia.
+
 Memoria pico 18,1 GB. Núcleo Gated DeltaNet (fla, caja de 8K, adelante+atrás): Windows 1.117 ms → con autoajuste ampliado
 401 ms → **Linux 33,6 ms**.
 
@@ -39,9 +45,12 @@ Memoria pico 18,1 GB. Núcleo Gated DeltaNet (fla, caja de 8K, adelante+atrás):
 | norma con compuerta fusionada | 1,7e-3 (orig. 2,9e-3) | dx/dz 1,7e-3 | |
 | softmax fp32, CE 248.320 clases, gathers | `banco_fp64.py` → TODO BIEN con el driver 26.40 | | 24 fallas con el driver 26.05 |
 
-**Pendiente:** equivalencia de punta a punta por *curva de entrenamiento* (mismo adaptador de partida, mismo orden de datos,
-camino original vs rápido). A nivel de gradiente de un solo ejemplo corto, cualquier cambio de redondeo bf16 (incluso uno de 1e-6
-en un módulo) mueve el gradiente total a coseno 0,977–0,994: la comparación se hace por curva y pérdida en dev.
+**De punta a punta:** desde el mismo adaptador y con el mismo orden de datos, la pérdida por paso del camino original y del rápido
+coincide (paso 1: 0,1008 / 0,1007; paso 2, tras una actualización: 0,0865 / 0,0869; el camino original en fp32 sin empaquetar se
+queda sin memoria en los ejemplos largos). Retomar un punto de guardado reproduce la curva (primer paso idéntico; deriva ≤ 0,0006
+por el no determinismo de la GPU). El empaquetado conserva exactamente los tokens supervisados de `codificar()` en todo el dataset.
+Nota: en un solo ejemplo corto, cualquier cambio de redondeo bf16 (incluso uno de 1e-6 en un módulo) mueve el gradiente total a
+coseno 0,977–0,994; por eso la equivalencia se juzga por componentes contra fp64 y por la curva, no por un gradiente suelto.
 
 ## Hallazgos (lo que costó encontrar)
 
@@ -58,6 +67,10 @@ en un módulo) mueve el gradiente total a coseno 0,977–0,994: la comparación 
    en alto+bajo bf16 con `torch.mm(..., out_dtype=torch.float32)` (5,4× más rápido que convertir a fp32): −35 % por capa.
 5. **SDPA de XPU.** En torch 2.12/Windows arma la matriz T×T (16K y 24K no entran); en torch 2.15/Linux es eficiente y correcta,
    con GQA nativa (`enable_gqa=True`). Triton 3.9 quitó `tl.make_block_ptr`: usar descriptores de tensor.
+7. **Estabilidad del hardware.** La B60 se «durmió» (runtime PM, D3cold) y no despertó: desapareció del sistema y el índice
+   `level_zero:0` pasó a ser otra GPU. Solución: `power/control=on` permanente con una regla udev
+   (`ATTR{vendor}=="0x8086", ATTR{device}=="0xe211", ATTR{power/control}="on"`) y elegir la GPU por nombre. Un reinicio PCI
+   (`remove` + `rescan`) de la GPU caída COLGÓ la máquina: no hacerlo. Dos procesos en la misma GPU → `DEVICE_LOST` de ambos.
 6. **Host de 14 GB.** Cargar el dataset como listas de Python dejó sin RAM al escritorio (el OOM mató gnome-shell y el montaje
    NTFS): los tokens van en `int32` de numpy. Un `index_select` de miles de posiciones a la vez disparó una aserción de índice y
    `DEVICE_LOST`: se junta por tramos.
@@ -77,7 +90,15 @@ python entrenar_b60.py ... --reanudar versiones/v001_corrida/paso_00040
   del base y del adaptador de partida, versiones, mezcla).
 - **Repaso**: `--repaso repaso.jsonl --repaso-frac 0.3` mezcla, por tokens SUPERVISADOS y estratificado por competencia
   (`meta.competencia` o `meta.tarea`), lo ya aprendido con el lote nuevo.
-- Pérdida solo en los turnos del asistente; `"_no_aprender": true` en un turno lo deja como contexto.
+- Pérdida solo en los turnos del asistente; `"_no_aprender": true` en un turno lo deja como contexto. `codificar()` ignora la
+  marca **en silencio** si el número de turnos del asistente no coincide con los tramos del texto: el entrenador se niega a
+  arrancar si pasa en un ejemplo extra (`codificar_chequeo.py`).
+- **Lote extra**: `--extra aprobados.jsonl --extra-factor 2` agrega ejemplos validados (duplicados en posiciones distintas del
+  barajado); el MANIFIESTO guarda ids, factor y md5. `verificar_extra.py` lo revisa antes (md5, `_no_aprender`, largo, tokens
+  supervisados por competencia).
+- **Retomar sin conocer el orden previo**: si el entrenador anterior barajó sin semilla, el orden no se puede reconstruir; se hace
+  una época nueva completa con el coseno continuando desde el lr del plan (`--lr`, `--warmup-ratio 0`, `--recalentar`).
+- `evaluar_dev.py`: pérdida en dev por grupo (`meta.fuente`/`comp`/`tarea`) de varios adaptadores.
 
 ## Pruebas
 
