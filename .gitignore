@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+versiones/
+salidas/
+registros/
+*.jsonl
+*.safetensors
+*.pt
+triton_cache/
+venv/
